@@ -102,6 +102,12 @@ Codex, like most MCP apps, gives up on a tool call after 60 seconds, so any call
 { "mcpServers": { "flow": { "command": "node", "args": ["/absolute/path/to/flow-mcp/dist/index.js"] } } }
 ```
 
+To change where generated files are saved (default: `~/flow-mcp-out`), pass an optional output directory path as an extra argument in `args` (or `--output /path/to/folder`):
+
+```json
+{ "mcpServers": { "flow": { "command": "node", "args": ["/absolute/path/to/flow-mcp/dist/index.js", "/path/to/output-folder"] } } }
+```
+
 **Other MCP apps** (Cursor, VS Code and others) take the same command and arguments in their own MCP
 settings. ChatGPT in the browser or the ChatGPT app can't use it: its connectors only reach servers on
 the internet, and this tool has to run on your own computer to drive your Chrome window.

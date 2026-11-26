@@ -5,14 +5,15 @@ import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CACHE_DIR as CAPTIONS_DIR } from "./captions.js";
-import { HOME_DIR } from "./chrome.js";
-import { OUTPUT_ROOT, shapes, type Core } from "./core.js";
+import { HOME_DIR, OUTPUT_ROOT, setOutputRoot } from "./chrome.js";
+import { shapes, type Core } from "./core.js";
 
 export const PORT = Number(process.env.FLOW_MCP_PORT ?? 8787);
 export const TOKEN_FILE = join(HOME_DIR, "token");
 const UPLOAD_DIR = join(HOME_DIR, "uploads");
 const STUDIO_HTML = fileURLToPath(new URL("../studio/index.html", import.meta.url));
 const MAX_UPLOAD = 200 * 1024 * 1024;
+const allowedOutputRoots = new Set<string>([OUTPUT_ROOT]);
 
 const MIME: Record<string, string> = {
   ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".gif": "image/gif",
@@ -44,7 +45,8 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 const inside = (file: string, dir: string) => resolve(file).startsWith(resolve(dir) + sep);
 
 function sendMedia(req: IncomingMessage, res: ServerResponse, file: string) {
-  if (!(inside(file, OUTPUT_ROOT) || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file)) return json(res, 404, { error: "Not found." });
+  const inOutputs = [...allowedOutputRoots, OUTPUT_ROOT].some((root) => inside(file, root));
+  if (!(inOutputs || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file)) return json(res, 404, { error: "Not found." });
   const { size } = statSync(file);
   const type = MIME[extname(file).toLowerCase()] ?? "application/octet-stream";
   const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
@@ -82,6 +84,12 @@ export async function startServer(core: Core): Promise<ServerRole> {
 
       const given = req.headers["x-flow-token"] ?? url.searchParams.get("token");
       if (given !== token) return json(res, 401, { error: "Missing or wrong token." });
+
+      const outHeader = req.headers["x-flow-output"];
+      if (typeof outHeader === "string" && outHeader.trim()) {
+        setOutputRoot(outHeader);
+        allowedOutputRoots.add(OUTPUT_ROOT);
+      }
 
       if (req.method === "GET" && url.pathname === "/media") return sendMedia(req, res, url.searchParams.get("path") ?? "");
 

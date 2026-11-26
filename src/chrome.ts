@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 
 export const FLOW_URL = "https://flow.google.com/";
@@ -16,6 +16,47 @@ export const inEnglish = (url: string): string => {
 };
 const FLOW_HOSTS = /^https:\/\/(flow\.google\.com|labs\.google\/fx)/;
 export const HOME_DIR = process.env.FLOW_MCP_HOME ?? join(homedir(), ".flow-mcp");
+
+function expandHome(p: string): string {
+  const trimmed = p.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+// Optional CLI argument in MCP config `args` (either positional, e.g. `[".../dist/index.js", "/path/to/out"]`,
+// or a flag such as `--output /path/to/out` / `--output=/path/to/out` / `-o /path/to/out`).
+function parseOutputArg(argv = process.argv.slice(2)): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i].trim();
+    if (!arg) continue;
+    if (arg === "--output" || arg === "--output-dir" || arg === "--out" || arg === "--dir" || arg === "-o") {
+      const next = argv[i + 1]?.trim();
+      if (next && !next.startsWith("-")) return next;
+      continue;
+    }
+    const eq = arg.match(/^(?:--output(?:-dir)?|--out|--dir|-o)=(.+)$/);
+    if (eq?.[1]?.trim()) return eq[1].trim();
+    if (!arg.startsWith("-")) return arg;
+  }
+  return undefined;
+}
+
+export const EXPLICIT_OUTPUT_ROOT = (() => {
+  const raw = parseOutputArg() ?? process.env.FLOW_MCP_OUTPUT?.trim();
+  return raw ? resolve(expandHome(raw)) : undefined;
+})();
+
+export let OUTPUT_ROOT = EXPLICIT_OUTPUT_ROOT ?? join(homedir(), "flow-mcp-out");
+process.env.FLOW_MCP_OUTPUT = OUTPUT_ROOT;
+
+export function setOutputRoot(dir: string): void {
+  const next = dir.trim();
+  if (!next) return;
+  OUTPUT_ROOT = resolve(expandHome(next));
+  process.env.FLOW_MCP_OUTPUT = OUTPUT_ROOT;
+}
+
 export const PROFILE_DIR = join(HOME_DIR, "chrome-profile");
 export const CDP_PORT = Number(process.env.FLOW_MCP_CDP_PORT ?? 9333);
 const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;

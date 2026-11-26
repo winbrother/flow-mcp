@@ -1,12 +1,16 @@
 import { readFileSync } from "node:fs";
-import { captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
+import { EXPLICIT_OUTPUT_ROOT, captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
 import { PORT, TOKEN_FILE } from "./server.js";
 
 // Used when another flow-mcp process (Studio or a second Claude client) already owns the Flow tab and queue.
 async function call(method: string, args: unknown): Promise<unknown> {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/${method}`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-flow-token": readFileSync(TOKEN_FILE, "utf8").trim() },
+    headers: {
+      "content-type": "application/json",
+      "x-flow-token": readFileSync(TOKEN_FILE, "utf8").trim(),
+      ...(EXPLICIT_OUTPUT_ROOT ? { "x-flow-output": EXPLICIT_OUTPUT_ROOT } : {}),
+    },
     body: JSON.stringify(args ?? {}),
   });
   const data = (await res.json()) as { error?: string };

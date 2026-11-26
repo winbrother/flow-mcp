@@ -699,4 +699,17 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
   (outline visible at 72 and 88 s). `watermark_margin` (10 here) grows the mask and makes it a diamond: no outline, a soft smudge remains on hard texture.
   `end_hold` {seconds, fade} holds the last frame and fades the picture to black (music_curve fades the sound with it). Checked on The Last Delivery: 103.75 s, -14.4 LUFS.
   The speech check hears "deliveries stopped" as "delivery stopped" on both Tyra and Kokoro: it is the listener, not the voice. Pass the real words as `text` to burnCaptions.
+- OMNI 1.2 FLASH DURATION SLIDER + VIRTUALIZED ASSET PICKER + SECOND PROSEMIRROR (2026-11-14):
+  1. Flow added `Omni 1.2 Flash` as the default video model (marking `Omni 1.1 Flash`, `Veo 3.1 - Fast`, and `Veo 3.1 - Quality` as "Leaving Dec 5"). On `Omni 1.2 Flash`, the old `4s|6s|8s|10s` radio buttons are gone and replaced by `<flow-duration-slider>` (`input.mdc-slider__input[aria-label="Length"]`, `min="0" max="12" step="1"` mapping linearly to `3 Sec .. 15 Sec` in `.duration-slider-value`). `pickRadio(page, "6s")` failed with `Flow has no "6s" option for the current mode/model`. `pickDuration` in `src/flow.ts` now sets `<flow-duration-slider>` when present (verifying `.duration-slider-value` reads `<N> Sec`) and falls back to the `${seconds}s` radio buttons for `Omni 1.1 Flash`. `duration` schema now accepts any integer `3..15`. `Omni 1.2 Flash` x1 credit quotes: `360p` = 3..10 (3–10 s) and 12/14/16/18/20 (11–15 s); `720p` = 3x the 360p cost (9..60 credits).
+  2. `openSettings` and `pickRadio` now scope to `flow-prompt-box-settings` so popover radios (`Image`, `Video`, `Frames`, `Ingredients`, `16:9`, `9:16`, `360p`, `720p`, `x1`–`x4`) never collide with outer page elements and tolerate Material icon ligature prefixes.
+  3. The `Asset list` in `Start`, `End`, `Add ingredients to the prompt box`, and `Add from project` is a `cdk-virtual-scroll-viewport` that only mounts ~15 options at once; older assets (`asset:Giong-Batch-A-scene-02`) timed out waiting to be visible. `attachAsset` and `createCharacter` now filter via `getByRole("textbox", { name: "Search assets" })` whenever the option is not immediately mounted.
+  4. Flow sometimes mounts a second `.ProseMirror` inside `flow-applet-prompt-box`, causing `page.locator(".ProseMirror").click()` to fail with a Playwright strict-mode violation (resolved to 2 elements). `typePrompt` now targets `flow-base-prompt-box .ProseMirror` first.
+- FLOW AGENT + TWO-LEVEL AGENT SETTINGS (2026-11-20):
+  1. Flow renamed the agent toggle's `aria-label` from `"Agent"` to `"Flow Agent"` (`agentToggle` now matches `/^(?:Flow )?Agent$/`) and renamed the prompt-box agent settings button from `"Settings"` to `"Agent settings"` (matched via `/^(?:Agent )?Settings$/i` inside `flow-base-prompt-box`).
+  2. `flow-agent-panel` (`Agent settings`) no longer has a `Save` button and splits image defaults into an `Image defaults` sub-panel (`heading "Image defaults"`, `Back` button, `radiogroup "Model"` with `label.radio-option` items instead of the old `"Image generation default model"` dropdown). `setAgentSettings`, `pickAgentImageModel`, and `closeAgentSettings` now navigate both levels and auto-save on `Back`.
 
+
+## Dev server / launch config
+
+Claude Code's `.claude/launch.json` defines one preview configuration, `studio`: `node dist/studio.js` on port 8787
+(build first with `npm run build`; or use `npm run studio` / `Flow Studio.command`). Other agents: run that command directly.
