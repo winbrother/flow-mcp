@@ -21,10 +21,19 @@ export interface FlowState {
   url: string;
   signedIn: boolean;
   inProject: boolean;
+  project_id?: string;
+  project_title?: string;
   plan?: string;
   credits_remaining?: number;
   composer?: string;
   hint?: string;
+}
+
+export interface FlowProject {
+  id: string;
+  title: string;
+  url: string;
+  open?: boolean;
 }
 
 const IMAGE_TIMEOUT_MS = 3 * 60_000;
@@ -39,13 +48,24 @@ export async function getFlowState(detailed = false): Promise<FlowState> {
   const url = page.url();
   // Signed-out visitors are bounced to the marketing page or Google's sign-in.
   const signedIn = !/\/about|accounts\.google\.com/.test(url);
-  const inProject = /\/project\//.test(url);
-  const state: FlowState = { url, signedIn, inProject };
+  const project_id = url.match(/\/project\/([0-9a-f-]{36})/i)?.[1];
+  const inProject = Boolean(project_id) || /\/project\//.test(url);
+  const state: FlowState = { url, signedIn, inProject, ...(project_id ? { project_id } : {}) };
   if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";
-  else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
-  else if (detailed) {
-    state.plan = await page.getByRole("button", { name: "Account details" }).innerText().then((t) => t.trim().split("\n")[0], () => undefined);
-    state.credits_remaining = await readCredits(page).catch(() => undefined);
+  else if (!inProject) {
+    state.hint =
+      "Signed in, but no project is open. Call flow_projects and flow_open_project to open an existing project, or flow_new_project to create one.";
+  } else if (detailed) {
+    state.project_title = await page
+      .getByRole("textbox", { name: "Editable text" })
+      .first()
+      .inputValue()
+      .then((t) => t.trim() || undefined, () => undefined);
+    const account = await readAccount(page).catch(() => ({} as { credits?: number; plan?: string }));
+    state.plan =
+      account.plan ??
+      (await page.getByRole("button", { name: "Account details" }).innerText().then((t) => t.trim().split("\n")[0] || undefined, () => undefined));
+    state.credits_remaining = account.credits;
     state.composer = await settingsTrigger(page).innerText().then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
   }
   return state;
@@ -105,13 +125,14 @@ async function closeAgentSettings(page: Page): Promise<void> {
   const back = page.locator("flow-agent-panel").getByRole("button", { name: "Back", exact: true });
   for (let i = 0; i < 3 && (await back.isVisible().catch(() => false)); i++) {
     await clearBackdrops(page);
-    await back.click({ timeout: 5000 }).catch(() => {});
+    // Floating mat-snack-bar toasts ("Moved to trash", etc.) can sit directly over the Back icon button.
+    await back.click({ force: true, timeout: 5000 }).catch(() => {});
     await pause(page, 800);
   }
 }
 
-// The balance only shows inside the account panel. That panel also holds "Sign out": never touch anything else in it.
-async function readCredits(page: Page): Promise<number | undefined> {
+// The balance and plan badge only show inside the account panel. That panel also holds "Sign out": never touch anything else in it.
+async function readAccount(page: Page): Promise<{ credits?: number; plan?: string }> {
   await dismissOverlays(page);
   await scrollToTop(page);
   await page.getByRole("button", { name: "Account details" }).click({ timeout: 5000 });
@@ -119,11 +140,17 @@ async function readCredits(page: Page): Promise<number | undefined> {
   try {
     await link.waitFor({ state: "visible", timeout: 5000 });
     const n = Number((await link.innerText()).replace(/[^\d]/g, ""));
-    return Number.isNaN(n) ? undefined : n;
+    const dialogText = await page.getByRole("dialog", { name: "Account settings" }).innerText().catch(() => "");
+    const plan = dialogText.match(/\b(ULTRA|PRO|FREE|PLUS)\b/)?.[1];
+    return { credits: Number.isNaN(n) ? undefined : n, plan };
   } finally {
     await dismissOverlays(page);
     await pause(page, 300);
   }
+}
+
+async function readCredits(page: Page): Promise<number | undefined> {
+  return (await readAccount(page)).credits;
 }
 
 const settingsTrigger = (page: Page) => page.getByRole("button", { name: "Settings trigger" });
@@ -457,16 +484,56 @@ async function closeSettings(page: Page): Promise<void> {
   if (await popover.count()) await page.getByRole("button", { name: "Settings trigger" }).click({ timeout: 5000 }).catch(() => undefined);
 }
 
+async function pickAspectRatio(page: Page, container: Locator, ratio: string): Promise<void> {
+  const trigger = container.getByRole("button", { name: /^Aspect ratio/i }).first();
+  if (await trigger.isVisible().catch(() => false)) {
+    const aria = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
+    const current = aria.replace(/^Aspect ratio:\s*/i, "").trim() || (await trigger.innerText().catch(() => "")).trim().split(/\s+/)[0];
+    if (current.toLowerCase() === ratio.toLowerCase()) return;
+    await trigger.click();
+    const menu = page.getByRole("menu").last();
+    await menu.waitFor({ state: "visible", timeout: 5000 });
+    const item = menu.getByRole("menuitemradio", { name: new RegExp(`^${escapeRe(ratio)}(?:\\b|\\s|$)`, "i") }).first();
+    if (!(await item.isVisible().catch(() => false))) {
+      const avail = (await menu.getByRole("menuitemradio").allInnerTexts().catch(() => [])).map((t) => t.replace(/\s+/g, " ").trim());
+      await page.keyboard.press("Escape");
+      await clearBackdrops(page);
+      throw new Error(`Flow has no "${ratio}" aspect ratio option. Available: ${avail.join(", ")}`);
+    }
+    await item.click();
+    await pause(page, 400);
+    return;
+  }
+  const radio = container.getByRole("radio", { name: ratio, exact: true }).first();
+  if (!(await radio.isVisible().catch(() => false))) {
+    throw new Error(`Flow has no "${ratio}" option for the current mode/model.`);
+  }
+  if (!(await radio.isChecked())) {
+    await radio.click();
+    await pause(page, 500);
+  }
+}
+
 async function applySettings(page: Page, job: Job): Promise<number> {
   const s = job.params;
   const framesMode = Boolean(s.first_frame || s.last_frame);
   await openSettings(page);
+  const settings = page.locator("flow-prompt-box-settings").first();
   await pickRadio(page, s.type === "image" ? "Image" : "Video");
   if (s.type === "video") await pickRadio(page, framesMode ? "Frames" : "Ingredients");
-  if (s.aspect_ratio) await pickRadio(page, s.aspect_ratio);
+  if (s.aspect_ratio) await pickAspectRatio(page, settings, s.aspect_ratio);
   const model = s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
   if (model) await pickModel(page, model);
-  if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}`));
+  if (s.resolution) {
+    if (s.type === "video") {
+      if (/^(360p|720p)$/i.test(s.resolution)) await pickRadio(page, new RegExp(`^${s.resolution}`, "i"));
+    } else if (/^(1k|2k)$/i.test(s.resolution)) {
+      await pickRadio(page, new RegExp(`^${s.resolution}$`, "i"));
+    }
+  }
+  if (s.type === "image" && s.thinking_level) {
+    await pickRadio(page, new RegExp(`^${s.thinking_level}$`, "i"));
+  }
   if (s.type === "video" && s.duration) await pickDuration(page, s.duration);
   await pickRadio(page, `x${s.variants ?? 1}`);
   await pause(page, 600);
@@ -587,6 +654,9 @@ export async function attachAsset(page: Page, opener: Locator, assetName: string
   await pause(page, 500);
 }
 
+// Enter submits in Flow and '@' opens an asset-search popup that hijacks subsequent keystrokes, so sanitize both.
+const singleLinePrompt = (text: string) => text.replace(/\s*\n+\s*/g, " ").replace(/@/g, "").trim();
+
 async function typePrompt(page: Page, prompt: string): Promise<void> {
   // Flow sometimes mounts a second hidden/applet .ProseMirror (flow-applet-prompt-box), which trips Playwright's
   // strict mode on an unscoped locator(".ProseMirror"). Scope to flow-base-prompt-box first.
@@ -595,8 +665,7 @@ async function typePrompt(page: Page, prompt: string): Promise<void> {
   await box.click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("Delete");
-  // Enter submits in Flow, so the prompt goes in as a single line.
-  await page.keyboard.type(prompt.replace(/\s*\n+\s*/g, " ").trim(), { delay: 8 });
+  await page.keyboard.type(singleLinePrompt(prompt), { delay: 8 });
   await pause(page, 500);
 }
 
@@ -749,10 +818,10 @@ async function renameTile(page: Page, tile: Locator, title: string): Promise<boo
   try {
     await hoverTile(page, tile);
     const more = tile.getByRole("button", { name: "More options" });
-    if (!(await more.isVisible({ timeout: 3000 }).catch(() => false))) return false;
+    if (!(await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false))) return false;
     await more.click();
     const rename = page.getByRole("menuitem", { name: "Rename", exact: true });
-    if (!(await rename.isVisible({ timeout: 4000 }).catch(() => false))) {
+    if (!(await rename.waitFor({ state: "visible", timeout: 4000 }).then(() => true, () => false))) {
       await page.keyboard.press("Escape");
       return false;
     }
@@ -820,11 +889,16 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
   throw lastError;
 }
 
-// The left-hand "Project navigation" (All media, Images, Videos, Characters...). Its Collapse button (a setting Flow
-// keeps for every project) turns it into a strip of icons with no labels, and getByText("Characters") then found
-// nothing visible. Each item's text holds its icon name and its label whether or not the label shows, so it is found by
-// label in both states. (Why the menu used to vanish altogether: see leaveSideMenu.)
+// Media filters (All media, Images, Videos, Characters, Scenes, Uploads) moved from the left "Project navigation"
+// drawer into the top "Media filters" group in Dec 2026. Check the top filter bar first, then fall back to the left rail.
 async function clickProjectNav(page: Page, item: string): Promise<boolean> {
+  const filterBtn = page.getByRole("group", { name: "Media filters" }).getByRole("button", { name: item, exact: true }).first();
+  if (await filterBtn.isVisible().catch(() => false)) {
+    if ((await filterBtn.getAttribute("aria-pressed")) !== "true") {
+      await filterBtn.click({ timeout: 5000 });
+    }
+    return true;
+  }
   const button = page
     .getByRole("navigation", { name: "Project navigation" })
     .locator("button, a")
@@ -849,11 +923,13 @@ async function leaveSideMenu(page: Page): Promise<void> {
     .catch(() => {});
 }
 async function openProjectNav(page: Page, item: string): Promise<void> {
+  await scrollToTop(page);
   if (await clickProjectNav(page, item)) return;
   // A page load shows the menu again in whatever state the user keeps it, and changes nothing about that choice.
   await page.goto(inEnglish(page.url()), { waitUntil: "domcontentloaded" });
   await pause(page, 3000);
-  if (!(await clickProjectNav(page, item))) throw new Error(`Flow's left-hand menu is not showing, so "${item}" could not be opened. Show the menu in the Flow window and try again.`);
+  await scrollToTop(page);
+  if (!(await clickProjectNav(page, item))) throw new Error(`Flow's "${item}" view could not be opened. Check the Flow window and try again.`);
 }
 
 // All media: through the left-hand menu when it shows. When it does not (collapsed and scrolled away), the top bar's
@@ -882,6 +958,12 @@ async function showAllMedia(page: Page, thorough = false): Promise<void> {
 
 async function ensureProjectGrid(page: Page): Promise<void> {
   await dismissOverlays(page);
+  await closeAgentSettings(page).catch(() => {});
+  const agentClose = page.locator("flow-agent-panel").getByRole("button", { name: "Close", exact: true }).first();
+  if (await agentClose.isVisible().catch(() => false)) {
+    await agentClose.click({ force: true, timeout: 5000 }).catch(() => {});
+    await pause(page, 600);
+  }
   const root = page.url().match(/^https:\/\/[^/]+\/project\/[0-9a-f-]{36}/)?.[0];
   // Compared by path: an address ending in ?hl=en is already the grid.
   if (root && new URL(page.url()).pathname !== new URL(root).pathname) {
@@ -1110,7 +1192,7 @@ export async function editCharacter(name: string, change?: string, job?: Job): P
     await page.keyboard.press("Backspace");
     // The character editor always draws a wide 16:9 picture (1376x768), whatever shape the portrait was. Told only "make
     // his coat red", it filled the frame with three Pips side by side (2026-10-02), so every edit pins a single figure.
-    const told = `${change.replace(/\s*\n+\s*/g, " ").trim().replace(/[.\s]*$/, ".")} Exactly one ${name} in the picture: never add copies of ${name} or extra poses side by side.`;
+    const told = `${singleLinePrompt(change).replace(/[.\s]*$/, ".")} Exactly one ${name} in the picture: never add copies of ${name} or extra poses side by side.`;
     await page.keyboard.type(told, { delay: 8 });
     await pause(page, 600);
     const start = page.getByRole("button", { name: "Start generation" });
@@ -1254,6 +1336,7 @@ async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): 
 export interface CharacterParams {
   name: string;
   image?: string;
+  images?: string[];
   describe?: string;
   aspect_ratio?: string;
   personality?: string;
@@ -1289,14 +1372,22 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
-  // A description generates the portrait first (free image), then the character is built from that picture.
+  // Recover cleanly if a previous run left Flow inside a character editor, edit view, or overlay.
+  await leaveCharacterEditor(page);
+  await ensureProjectGrid(page);
+  const projectUrl = page.url().match(/^https:\/\/[^/]+\/project\/[0-9a-f-]{36}/)?.[0] ?? page.url();
+
+  const dummyJob = (job ?? ({ id: "char", status: "running", files: [], attempts: 1, createdAt: "" } as unknown as Job)) as Job;
+  const refs = [...(c.image ? [c.image] : []), ...(c.images ?? [])];
   let portrait: string | undefined;
-  if (!c.image) {
-    if (!c.describe) throw new Error("Pass either an image or a description for the character.");
+
+  // No image(s) given: generate a free portrait from `describe` first, then build the character from it.
+  if (!refs.length) {
+    if (!c.describe) throw new Error("Pass `describe`, `image`, or `images` for the character.");
     if (job) job.progress = "drawing the character";
     const dir = join(OUTPUT_ROOT, "_cast");
     const made = await runGeneration({
-      ...(job ?? ({ id: "char", status: "running", files: [], attempts: 1, createdAt: "" } as unknown as Job)),
+      ...dummyJob,
       files: [],
       params: {
         prompt: c.describe,
@@ -1308,87 +1399,266 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
       },
     } as Job);
     portrait = made[0];
-    c = { ...c, image: portrait };
+    refs.push(portrait);
   }
-  const image = c.image!;
-  const projectUrl = page.url();
+
+  // Multi-asset (or image + describe): upload any local files on the project grid first, then attach all of them as
+  // ingredients on /character and generate the character natively in Flow (Nano Banana, free).
+  const useMultiAssetComposer = refs.length > 1 || (refs.length === 1 && Boolean(c.describe) && !portrait);
+  const uploadedAssetNames: string[] = [];
+  if (useMultiAssetComposer) {
+    if (job) job.progress = "preparing character reference assets";
+    for (let i = 0; i < refs.length; i++) {
+      uploadedAssetNames.push(await uploadAsset(page, dummyJob, refs[i], `char-${i + 1}`));
+    }
+  }
+
   await dismissOverlays(page);
   await scrollToTop(page);
-
   await openProjectNav(page, "Characters");
-  await pause(page, 1500);
-  // With no characters yet Flow jumps straight to the creation page.
-  const create = page.getByRole("button", { name: "New character" });
-  if (await create.isVisible().catch(() => false)) await create.click();
-  await page.waitForURL(/\/character$/, { timeout: 15_000 });
 
-  if (image.startsWith(ASSET_PREFIX)) {
-    const title = image.slice(ASSET_PREFIX.length).trim();
-    await page.getByRole("button", { name: "Add from project", exact: true }).click();
-    const list = page.getByRole("listbox", { name: "Asset list" });
-    await list.waitFor({ state: "visible", timeout: 10_000 });
-    let option = optionByName(list, title);
-    const search = page.getByRole("textbox", { name: "Search assets" }).first();
-    if (!(await option.isVisible().catch(() => false)) && (await search.isVisible().catch(() => false))) {
-      await search.fill(title);
-      await pause(page, 800);
-      option = optionByName(list, title);
+  // With no characters yet Flow jumps straight to /character; otherwise wait for "New character" and click it.
+  const create = page.getByRole("button", { name: "New character", exact: true });
+  const landed = await Promise.race([
+    page.waitForURL(/\/character$/, { timeout: 10_000 }).then(() => "url" as const, () => null),
+    create.waitFor({ state: "visible", timeout: 10_000 }).then(() => "btn" as const, () => null),
+  ]);
+  if (landed === "btn" || (await create.isVisible().catch(() => false))) {
+    await dismissOverlays(page);
+    await create.click();
+  }
+  await page.waitForURL(/\/character$/, { timeout: 15_000 });
+  await dismissOverlays(page);
+
+  if (useMultiAssetComposer) {
+    if (job) job.progress = "attaching character references";
+    const clear = page.getByRole("button", { name: "Clear prompt" });
+    if (await clear.isVisible().catch(() => false)) {
+      await clear.click();
+      await pause(page, 400);
     }
-    if (!(await option.isVisible().catch(() => false))) {
-      const uploadsTab = page.getByRole("tab", { name: "Uploads" });
-      if (await uploadsTab.isVisible().catch(() => false)) {
-        await uploadsTab.click();
-        await pause(page, 1000);
+    const opener = page.getByRole("button", { name: "Add ingredients to the prompt box" });
+    for (const assetName of uploadedAssetNames) {
+      await attachAsset(page, opener, assetName);
+    }
+    const promptText =
+      c.describe?.trim() ||
+      `Single consistent character portrait of ${c.name} matching all attached reference images exactly, preserving the same face, hair, skin, build, and clothing. Exactly one ${c.name} in the picture.`;
+    await typePrompt(page, promptText);
+    const start = page.getByRole("button", { name: "Start generation", exact: true });
+    await start.waitFor({ state: "visible", timeout: 10_000 });
+    await start.click();
+    if (job) job.progress = "generating character from references";
+    await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
+
+    // Initial character generation navigates immediately to /character/<uuid> while the portrait renders.
+    const portraitImg = page.getByRole("img", { name: "Generated character image" }).first();
+    const deadline = Date.now() + IMAGE_TIMEOUT_MS;
+    while (true) {
+      await pause(page, 2500);
+      const visible = await portraitImg.isVisible().catch(() => false);
+      const src = visible ? await portraitImg.getAttribute("src").catch(() => null) : null;
+      const busy = await page.evaluate(() => /\b\d{1,3}%\b/.test(document.body.innerText)).catch(() => false);
+      if (visible && src && !busy) break;
+      const errText = await page.locator("flow-error-tile").first().innerText().catch(() => "");
+      if (errText) throw new Error(`Flow failed to generate character "${c.name}": ${errText.replace(/\s+/g, " ").trim()}`);
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for Flow to generate character "${c.name}".`);
+    }
+    portrait = await savePortrait(page, c.name).catch(() => undefined);
+  } else {
+    const image = refs[0];
+    if (image.startsWith(ASSET_PREFIX)) {
+      const title = image.slice(ASSET_PREFIX.length).trim();
+      await page.getByRole("button", { name: "Add from project", exact: true }).click();
+      const list = page.getByRole("listbox", { name: "Asset list" });
+      await list.waitFor({ state: "visible", timeout: 10_000 });
+      let option = optionByName(list, title);
+      const search = page.getByRole("textbox", { name: "Search assets" }).first();
+      if (!(await option.isVisible().catch(() => false)) && (await search.isVisible().catch(() => false))) {
+        await search.fill(title);
+        await pause(page, 800);
         option = optionByName(list, title);
       }
+      if (!(await option.isVisible().catch(() => false))) {
+        const uploadsTab = page.getByRole("tab", { name: "Uploads" });
+        if (await uploadsTab.isVisible().catch(() => false)) {
+          await uploadsTab.click();
+          await pause(page, 1000);
+          option = optionByName(list, title);
+        }
+      }
+      if (!(await option.isVisible().catch(() => false))) {
+        await page.keyboard.press("Escape");
+        await clearBackdrops(page);
+        throw new Error(`No image titled "${title}" in the Flow project. Use flow_assets to list titles.`);
+      }
+      await option.click();
+      await page.getByRole("button", { name: "Add media", exact: true }).click();
+      await list.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
+    } else {
+      if (!existsSync(image)) throw new Error(`File not found: ${image}`);
+      const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
+      await page.getByRole("button", { name: "Upload", exact: true }).click();
+      await (await chooser).setFiles(image);
     }
-    if (!(await option.isVisible().catch(() => false))) {
-      await page.keyboard.press("Escape");
-      throw new Error(`No image titled "${title}" in the Flow project. Use flow_assets to list titles.`);
-    }
-    await option.click();
-    await page.getByRole("button", { name: "Add media", exact: true }).click();
-  } else {
-    if (!existsSync(image)) throw new Error(`File not found: ${image}`);
-    const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
-    await page.getByRole("button", { name: "Upload", exact: true }).click();
-    await (await chooser).setFiles(image);
+    await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
   }
-  await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
   const url = page.url();
+  await dismissOverlays(page);
 
   const name = page.getByRole("textbox", { name: "Character name" });
   await name.waitFor({ state: "visible", timeout: 15_000 });
+  await name.click();
   await name.fill(c.name);
   await name.press("Enter");
+  await pause(page, 400);
   if (c.personality) await page.getByRole("textbox", { name: "Character personality" }).fill(c.personality);
 
   if (c.voice) {
     await page.getByRole("button", { name: "Select a voice" }).click();
     const voices = page.getByRole("listbox", { name: "Asset list" });
     await voices.waitFor({ state: "visible", timeout: 10_000 });
-    const option = optionByName(voices, c.voice);
+    let option = optionByName(voices, c.voice);
+    // The voice listbox is virtualised (~15 items mounted), so voices further down the alphabet need Search.
+    const voiceSearch = page.getByRole("textbox", { name: "Search assets" }).first();
+    if (!(await option.isVisible().catch(() => false)) && (await voiceSearch.isVisible().catch(() => false))) {
+      await voiceSearch.fill(c.voice);
+      await pause(page, 800);
+      option = optionByName(voices, c.voice);
+    }
     if (!(await option.isVisible().catch(() => false))) {
       const available = (await voices.getByRole("option").allInnerTexts()).map((t) => t.split("\n").filter((l) => l && l !== "voice_selection").join(" - "));
-      await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Close" }).click().catch(() => page.keyboard.press("Escape"));
+      await clearBackdrops(page);
       throw new Error(`Voice "${c.voice}" not found. Character was created without a voice. Available: ${available.join("; ")}`);
     }
     await option.click();
     // "Customize performance" would turn this into generating a new voice (preview + save); stock voices only.
     await page.getByRole("button", { name: "Add to character", exact: true }).click();
-    await pause(page, 1000);
+    await voices.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
+    await pause(page, 800);
   }
 
+  await dismissOverlays(page);
   // Flow labels this "Done editing" or just "Done" depending on the panel state.
   await page.getByRole("button", { name: /^Done( editing)?$/ }).first().click();
   await page.waitForURL((u) => !/\/character/.test(u.pathname), { timeout: 15_000 }).catch(() => page.goto(inEnglish(projectUrl)));
   await pause(page, 1000);
+  await dismissOverlays(page);
   // Flow drops the new character into the composer; leave the composer empty for the next job.
   const clear = page.getByRole("button", { name: "Clear prompt" });
   if (await clear.isVisible().catch(() => false)) await clear.click();
   await showAllMedia(page);
   if (c.describe) rememberCharacter(c.name, c.describe);
   return { name: c.name, url, portrait };
+}
+
+// In-place image edit in Flow's new image editor (Nano Banana 3, 0 credits). Opens the image tile -> Edit ->
+// applies optional reference images and settings (aspect_ratio, model, resolution, thinking_level) -> generates
+// a new version in place -> downloads it.
+export async function runImageEdit(job: Job): Promise<string[]> {
+  const state = await getFlowState();
+  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+  const page = await getFlowPage();
+  const s = job.params;
+  const title = s.edit_image_asset!;
+
+  await ensureProjectGrid(page);
+  // Upload any local reference images while on the project grid before opening the image editor.
+  const uploadedRefs: string[] = [];
+  for (const [i, ref] of (s.reference_images ?? []).entries()) {
+    uploadedRefs.push(await uploadAsset(page, job, ref, `imgedit-ref${i + 1}`));
+  }
+
+  const matches = (a: FlowAsset) => a.kind === "image" && a.name.toLowerCase().startsWith(title.toLowerCase());
+  const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
+  if (!found) throw new Error(`No image whose title starts with "${title}". Use flow_assets to list titles.`);
+
+  const tile = tileOf(page, found);
+  await tile.scrollIntoViewIfNeeded();
+  await tile.click();
+  await page.waitForURL(/\/edit\//, { timeout: 20_000 });
+  await pause(page, 2000);
+
+  const editBtn = page.getByRole("group", { name: "Image stage actions" }).getByRole("button", { name: "Edit", exact: true }).first();
+  if (await editBtn.isVisible().catch(() => false)) {
+    await editBtn.click();
+    await pause(page, 800);
+  }
+
+  // Apply optional image editor settings (aspect_ratio, model, resolution, thinking_level).
+  if (s.aspect_ratio || s.model || s.resolution || s.thinking_level) {
+    await openSettings(page);
+    const settings = page.locator("flow-prompt-box-settings").first();
+    if (s.aspect_ratio) await pickAspectRatio(page, settings, s.aspect_ratio);
+    const model = LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
+    if (model) await pickModel(page, model);
+    if (s.resolution && /^(1k|2k)$/i.test(s.resolution)) await pickRadio(page, new RegExp(`^${s.resolution}$`, "i"));
+    if (s.thinking_level) await pickRadio(page, new RegExp(`^${s.thinking_level}$`, "i"));
+    await closeSettings(page);
+  }
+
+  // Attach any reference images inside the image editor's prompt box.
+  for (const name of uploadedRefs) {
+    await attachAsset(page, page.locator("flow-base-prompt-box").getByRole("button", { name: "Add ingredients to the prompt box" }), name);
+  }
+
+  // Snapshot history count before generating so we can detect when the new version arrives.
+  const historyImgs = page.getByRole("region", { name: "History" }).locator("img[alt=\"Tile displaying a user's image\"], img[data-media-id]");
+  const beforeHistory = await historyImgs.count().catch(() => 0);
+
+  await typePrompt(page, s.prompt);
+  const start = page.locator("flow-base-prompt-box").getByRole("button", { name: "Start generation" });
+  if (!(await start.isEnabled())) throw new Error("Flow did not accept the image edit prompt (Start generation stayed disabled).");
+  job.credits = 0;
+  await start.click();
+
+  const deadline = Date.now() + IMAGE_TIMEOUT_MS;
+  let seenProgress = false;
+  for (;;) {
+    await pause(page, 2500);
+    const text = await page.locator("main").first().innerText().catch(() => "");
+    const pct = text.match(/(\d+)%/)?.[0];
+    job.progress = pct;
+    if (pct) seenProgress = true;
+    const nowHistory = await historyImgs.count().catch(() => 0);
+    if (!pct && (nowHistory > beforeHistory || seenProgress)) break;
+    const errText = await page.locator("flow-error-tile").first().innerText().catch(() => "");
+    if (errText) throw new Error(`Flow failed to edit image "${found.name}": ${errText.replace(/\s+/g, " ").trim()}`);
+    if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish editing the image.");
+  }
+  job.progress = undefined;
+  await pause(page, 1500);
+
+  // Download directly from the image editor ("Download media"), falling back to the grid tile if needed.
+  mkdirSync(s.output_dir, { recursive: true });
+  let saved: string[] = [];
+  const dlBtn = page.getByRole("button", { name: "Download media" }).first();
+  if (await dlBtn.isVisible().catch(() => false)) {
+    await useOwnDownloadDir(page);
+    const before = downloadsNow();
+    await dlBtn.click();
+    const original = page.getByRole("menuitem", { name: /original/i }).first();
+    if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
+      const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: /upscaled/i }).first();
+      const wanted = s.download_quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
+      await wanted.click();
+    }
+    const file = await waitForDownloadedFile(page, before, s.download_quality === "upscaled" ? 300_000 : 120_000);
+    const target = join(s.output_dir, `${s.file_stem}${extensionOf(file)}`);
+    moveFile(file, target);
+    saved = [target];
+    await page.keyboard.press("Escape").catch(() => {});
+  }
+
+  await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
+  await pause(page, 1500);
+  await ensureProjectGrid(page).catch(() => {});
+  if (!saved.length) {
+    saved = await downloadTile(page, tileOf(page, found), join(s.output_dir, s.file_stem), s.download_quality ?? "original");
+  }
+  job.flow_assets = [found.name];
+  return saved;
 }
 
 const EDIT_TIMEOUT_MS = 10 * 60_000;
@@ -1421,7 +1691,7 @@ export async function runEdit(job: Job): Promise<string[]> {
   await box.click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("Delete");
-  const prompt = s.prompt.replace(/\s*\n+\s*/g, " ").trim();
+  const prompt = singleLinePrompt(s.prompt);
   await page.keyboard.type(prompt, { delay: 8 });
   await pause(page, 600);
   const start = page.getByRole("button", { name: "Start generation" });
@@ -1479,7 +1749,7 @@ async function setAgentMode(page: Page, on: boolean): Promise<void> {
 }
 
 // "Never" lets the agent generate without asking; it is switched back to "Always" as soon as the batch ends.
-async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAspect?: string): Promise<void> {
+async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAspect?: string, thinkingLevel?: string): Promise<void> {
   // Scoped to the prompt box: Flow added a second "Settings" button to the top bar ("View settings", seen 2026-10-13),
   // and an unscoped lookup matched both and failed every agent batch. Flow also renamed the composer button to "Agent settings".
   await clearBackdrops(page);
@@ -1488,18 +1758,22 @@ async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAs
   try {
     await page.getByRole("heading", { name: "Agent settings" }).waitFor({ state: "visible", timeout: 8000 });
     await panel.getByRole("radio", { name: new RegExp(`^${confirm}\\b`) }).click();
-    if (imageAspect) {
+    if (imageAspect || thinkingLevel) {
       const imageDefaults = panel.getByRole("button", { name: /^Image defaults/ });
       if (await imageDefaults.isVisible().catch(() => false)) {
         await imageDefaults.click();
         await page.getByRole("heading", { name: "Image defaults" }).waitFor({ state: "visible", timeout: 8000 });
-        await panel.getByRole("radio", { name: imageAspect, exact: true }).first().click();
+        if (imageAspect) await pickAspectRatio(page, panel, imageAspect);
         await panel.getByRole("radio", { name: "x1", exact: true }).first().click();
         await pickAgentImageModel(page);
-        await panel.getByRole("button", { name: "Back", exact: true }).click();
+        if (thinkingLevel) {
+          const tl = panel.getByRole("radio", { name: new RegExp(`^${thinkingLevel}$`, "i") }).first();
+          if (await tl.isVisible().catch(() => false)) await tl.click();
+        }
+        await panel.getByRole("button", { name: "Back", exact: true }).click({ force: true });
         await page.getByRole("heading", { name: "Agent settings" }).waitFor({ state: "visible", timeout: 5000 });
       } else {
-        await panel.getByRole("radio", { name: imageAspect, exact: true }).first().click();
+        if (imageAspect) await pickAspectRatio(page, panel, imageAspect);
         await panel.getByRole("radio", { name: "x1", exact: true }).first().click();
         await pickAgentImageModel(page);
       }
@@ -1516,10 +1790,13 @@ async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAs
   }
 }
 
-// "Reuse prompt" on an agent-made tile opens the agent's session panel, which hides the normal composer.
+// "Reuse prompt" on an agent-made tile or an open Flow Agent drawer hides the normal composer.
 async function closeAgentSession(page: Page): Promise<void> {
-  const panel = page.getByRole("button", { name: "Start new session" });
-  if (await panel.isVisible().catch(() => false)) {
+  const closeBtn = page.locator("flow-agent-panel").getByRole("button", { name: "Close", exact: true }).first();
+  if (await closeBtn.isVisible().catch(() => false)) {
+    await closeBtn.click({ force: true, timeout: 5000 }).catch(() => {});
+    await pause(page, 1000);
+  } else if (await page.getByRole("button", { name: "Start new session" }).isVisible().catch(() => false)) {
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await pause(page, 1000);
   }
@@ -1678,8 +1955,7 @@ async function agentRound(
     step(job, `matching image ${k + 1} of ${fresh.length} to its scene`);
     await scanGrid(page, (seen) => seen.some((x) => x.id === tile.id));
     const el = mediaTile(page, tile.id!);
-    await el.scrollIntoViewIfNeeded();
-    await el.hover();
+    await hoverTile(page, el, 350);
     await el.getByRole("button", { name: "Reuse prompt" }).click();
     await pause(page, 900);
     prompts.push(await page.locator(".ProseMirror").first().innerText());
@@ -1738,8 +2014,10 @@ export async function runContinue(job: Job): Promise<string[]> {
     await hoverTile(page, tile);
     await tile.click();
     await page.waitForURL(/\/edit\//, { timeout: 30_000 });
-    await pause(page, 4000);
-    await page.getByRole("button", { name: "Skip to next clip" }).click();
+    const skipNext = page.getByRole("button", { name: "Skip to next clip" });
+    const skipDeadline = Date.now() + 20_000;
+    while (Date.now() < skipDeadline && (await skipNext.isDisabled().catch(() => true))) await pause(page, 500);
+    await skipNext.click();
     await pause(page, 2500);
     await page.getByRole("button", { name: "Save frame" }).click();
     await pause(page, 4500);
@@ -1861,7 +2139,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     step(job, "switching Agent mode on");
     await setAgentMode(page, true);
     step(job, "setting the agent to generate without asking");
-    await setAgentSettings(page, "Never", s.aspect_ratio ?? "16:9");
+    await setAgentSettings(page, "Never", s.aspect_ratio ?? "16:9", s.thinking_level);
     for (let round = 0; round < 3; round++) {
       const todo = scenes.map((_, i) => i).filter((i) => !done.has(i));
       if (!todo.length) break;
@@ -1961,17 +2239,155 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   return files;
 }
 
+// Navigates to Flow's home page when needed and waits until it is signed in and ready to show projects.
+async function ensureHomePage(page: Page): Promise<void> {
+  if (new URL(page.url()).pathname !== "/") {
+    await page.goto(inEnglish("https://flow.google.com/"), { waitUntil: "domcontentloaded" });
+  }
+  if (/\/about|accounts\.google\.com/.test(page.url())) {
+    throw new Error("Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.");
+  }
+  // Dec 2026: Flow's home page defaults to the "Quick Flows" tab; Projects and "New project" live under the "Projects" tab.
+  const projectsTab = page.getByRole("tab", { name: "Projects", exact: true }).first();
+  const button = page.getByRole("button", { name: /new project/i }).first();
+  await Promise.race([
+    projectsTab.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {}),
+    button.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {}),
+  ]);
+  if ((await projectsTab.isVisible().catch(() => false)) && (await projectsTab.getAttribute("aria-selected")) !== "true") {
+    await projectsTab.click();
+    await pause(page, 600);
+  }
+  await button.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {
+    throw new Error('Flow\'s home page shows no "New project" button. Check the Flow window is signed in.');
+  });
+  // Project cards are inside flow-projects-grid and may appear slightly after the header/button.
+  await page.locator("flow-project-card").first().waitFor({ state: "visible", timeout: 4_000 }).catch(() => {});
+}
+
+// Collects every <flow-project-card> on Flow's home page, scrolling main.aisandbox-content if the list overflows.
+async function scanProjects(page: Page): Promise<FlowProject[]> {
+  await page.evaluate(() => {
+    const main = document.querySelector("main.aisandbox-content");
+    if (main) main.scrollTop = 0;
+  });
+  const found = new Map<string, FlowProject>();
+  for (let step = 0; step < 50; step++) {
+    const batch = await page.evaluate(() =>
+      [...document.querySelectorAll("flow-project-card")]
+        .map((card) => {
+          const href = card.querySelector('a[href*="/project/"]')?.getAttribute("href") ?? "";
+          const id = href.match(/\/project\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase();
+          const title = card.querySelector(".project-title-text")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+          return id ? { id, title, url: `https://flow.google.com/project/${id}` } : null;
+        })
+        .filter((p): p is { id: string; title: string; url: string } => Boolean(p)),
+    );
+    for (const p of batch) if (!found.has(p.id)) found.set(p.id, p);
+    const moved = await page.evaluate(() => {
+      const main = document.querySelector("main.aisandbox-content");
+      if (!main) return false;
+      const before = main.scrollTop;
+      main.scrollTop = before + main.clientHeight * 0.8;
+      return main.scrollTop > before;
+    });
+    if (!moved) break;
+    await pause(page, 400);
+  }
+  await page.evaluate(() => {
+    const main = document.querySelector("main.aisandbox-content");
+    if (main) main.scrollTop = 0;
+  });
+  return [...found.values()];
+}
+
+function pickProject(projects: FlowProject[], needle: string): FlowProject {
+  const lower = needle.toLowerCase();
+  const tiers: Array<(p: FlowProject) => boolean> = [
+    (p) => p.title === needle,
+    (p) => p.title.toLowerCase() === lower,
+    (p) => p.title.toLowerCase().startsWith(lower),
+  ];
+  for (const matches of tiers) {
+    const hits = projects.filter(matches);
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) {
+      const choices = hits.map((p) => `"${p.title}" (${p.id})`).join(", ");
+      throw new Error(`Multiple projects match "${needle}": ${choices}. Pass the exact project ID instead.`);
+    }
+  }
+  if (!projects.length) throw new Error("No Flow projects found. Call flow_new_project to create one.");
+  const available = projects.map((p) => `"${p.title}"`).join(", ");
+  throw new Error(`No Flow project matches "${needle}". Available projects: ${available}.`);
+}
+
+async function waitForProjectReady(page: Page, id: string, fallbackTitle = ""): Promise<{ id: string; url: string; title: string }> {
+  const name = page.getByRole("textbox", { name: "Editable text" }).first();
+  await page.waitForURL(new RegExp(`/project/${id}`, "i"), { timeout: 30_000 }).catch(() => {});
+  if (!new RegExp(`/project/${id}`, "i").test(page.url())) {
+    throw new Error(`Flow did not open project ${id} (now at ${page.url()}). Check that the project exists and you are signed in.`);
+  }
+  await Promise.race([
+    name.waitFor({ state: "visible", timeout: 20_000 }).catch(() => {}),
+    page.locator(".ProseMirror").first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => {}),
+  ]);
+  const title = (await name.inputValue().catch(() => "")).trim() || fallbackTitle;
+  return { id, url: `https://flow.google.com/project/${id}`, title };
+}
+
+// Lists the user's Flow projects from the home page, restoring any currently open project afterwards.
+export async function listProjects(): Promise<FlowProject[]> {
+  const page = await getFlowPage();
+  const prevUrl = page.url();
+  if (/\/about|accounts\.google\.com/.test(prevUrl)) {
+    throw new Error("Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.");
+  }
+  const currentId = prevUrl.match(/\/project\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase();
+  await ensureHomePage(page);
+  const projects = await scanProjects(page);
+  if (currentId) {
+    await page.goto(inEnglish(prevUrl), { waitUntil: "domcontentloaded" });
+    await page.waitForURL(/\/project\//, { timeout: 15_000 }).catch(() => {});
+  }
+  return projects.map((p) => (p.id === currentId ? { ...p, open: true } : p));
+}
+
+// Opens an existing Flow project by UUID, full URL, or title (exact / case-insensitive / prefix).
+export async function openProject(project: string): Promise<{ id: string; url: string; title: string }> {
+  const page = await getFlowPage();
+  if (/\/about|accounts\.google\.com/.test(page.url())) {
+    throw new Error("Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.");
+  }
+  const needle = project.trim();
+  const directId =
+    needle.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)?.[0]?.toLowerCase() ??
+    needle.match(/\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)?.[1]?.toLowerCase();
+  if (directId) {
+    if (page.url().match(/\/project\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase() !== directId) {
+      await page.goto(inEnglish(`https://flow.google.com/project/${directId}`), { waitUntil: "domcontentloaded" });
+    }
+    return waitForProjectReady(page, directId);
+  }
+  await ensureHomePage(page);
+  const projects = await scanProjects(page);
+  const match = pickProject(projects, needle);
+  const link = page.locator(`flow-project-card a[href*="/project/${match.id}"]`).first();
+  if (await link.count().catch(() => 0)) {
+    await link.scrollIntoViewIfNeeded().catch(() => {});
+    await link.click();
+  } else {
+    await page.goto(inEnglish(match.url), { waitUntil: "domcontentloaded" });
+  }
+  return waitForProjectReady(page, match.id, match.title);
+}
+
 // A fresh Flow project, so a film can start from scratch without anyone clicking. Mapped live (2026-10-30): Flow's home
 // page has one button "New project", which opens /project/<uuid>; on the project page the name is a text box whose
 // accessible name is "Editable text" (it holds Flow's default name, e.g. "Oct 29 - 22:17").
 export async function createProject(title?: string): Promise<{ id: string; url: string; title: string }> {
   const page = await getFlowPage();
-  await page.goto(inEnglish("https://flow.google.com/"), { waitUntil: "domcontentloaded" });
-  const button = page.getByRole("button", { name: /new project/i }).first();
-  await button.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {
-    throw new Error("Flow's home page shows no \"New project\" button. Check the Flow window is signed in.");
-  });
-  await button.click();
+  await ensureHomePage(page);
+  await page.getByRole("button", { name: /new project/i }).first().click();
   await page.waitForURL(/\/project\/[0-9a-f-]{36}/, { timeout: 30_000 }).catch(() => {
     throw new Error("Pressed \"New project\" but Flow did not open a project within 30 s.");
   });

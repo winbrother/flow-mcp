@@ -1,7 +1,7 @@
 // Guidance handed to the calling model through flow_status, so it plans scenes that Flow can actually run.
 export const PLAYBOOK = {
   workflow: [
-    "Call flow_status first. If it returns a hint, relay it to the user and stop.",
+    "Call flow_status first. If signedIn is false, relay its hint to the user and stop. If signedIn is true and inProject is false, call flow_projects and flow_open_project (or flow_new_project) instead of asking the user to click a project manually.",
     "Plan the whole piece as scenes of one shot each, then send them in ONE flow_generate call so file numbering and chaining work.",
     "Tell the user the expected credit total before queueing anything that costs credits.",
     "Call flow_wait repeatedly until finished is true; scenes run one at a time with 25-70 s pauses.",
@@ -10,16 +10,14 @@ export const PLAYBOOK = {
     "No call blocks for more than about 45 s. A reply with still_working and a task_id means Flow is still busy with it: pass the task_id to flow_wait, and never repeat the call.",
   ],
   models: {
-    "Omni 1.2 Flash": "Flow's newest Omni model. Supports duration 3-15s (Length slider) and 360p/720p. 360p is 3-20 credits (3-15s); 720p is 9-60 credits (e.g. 12 at 4s, 18 at 6s, 24 at 8s, 30 at 10s).",
-    "Omni 1.1 Flash": "7 credits at 4s, 12 at 8s (720p). Supports duration 4/6/8/10 and 360p/720p. Leaving Dec 5.",
+    "Omni 1.2 Flash": "Flow's flagship video model. Supports duration 3-15s (Length slider) and 360p/720p. 360p is 3-20 credits (3-15s); 720p is 9-60 credits (e.g. 12 at 4s, 18 at 6s, 24 at 8s, 30 at 10s).",
     "Veo 3.1 - Lite": "10 credits, fixed 8s.",
-    "Veo 3.1 - Fast": "20 credits, fixed 8s.",
-    "Veo 3.1 - Quality": "100 credits, fixed 8s. Needs max_credits raised explicitly.",
-    "Nano Banana (newest, 2.1 today)": "Images, 0 credits; picked automatically for images. Use it to make keyframes and product stills before spending on video. Pro and 2 Lite are also 0 credits, when named.",
+    "Nano Banana 3 (default for images)": "Images, 0 credits; picked automatically for images. Supports 1k/2k resolution, thinking_level (low/medium/high), 14 aspect ratios, and free in-place editing via flow_image_edit. Nano Banana 2.1 and 2 Lite are also 0 credits when named.",
   },
   prompt_order: "subject and action -> shot size and camera move -> location -> visual style -> lighting -> sound/dialogue",
   prompt_rules: [
     "Write prompts in English, one continuous shot per scene, one camera move per scene.",
+    "Never use '@' mentions in prompts (Flow opens an asset-search popup on '@' and types the rest of the prompt into it). Attach assets via reference_images ('asset:<title>'), first_frame/last_frame, or attach/references, and refer to them by plain name.",
     "Name the camera behaviour explicitly (static locked-off, slow push-in, orbit, crane up, handheld).",
     "Repeat the full description of a recurring character or product in every scene; Flow has no memory between scenes.",
     "Put spoken lines in quotes and say who speaks; keep a line short enough for the clip length.",

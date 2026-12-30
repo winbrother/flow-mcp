@@ -7,9 +7,10 @@ export interface SceneParams {
   type: "video" | "image";
   max_credits: number;
   duration?: number;
-  resolution?: "360p" | "720p";
+  resolution?: "360p" | "720p" | "1k" | "2k";
+  thinking_level?: "low" | "medium" | "high";
   model?: string;
-  aspect_ratio?: "16:9" | "9:16" | "1:1" | "4:3" | "3:4";
+  aspect_ratio?: string;
   variants?: number;
   first_frame?: string;
   first_frame_at?: number;
@@ -18,6 +19,7 @@ export interface SceneParams {
   chain_from?: string;
   reference_from?: string;
   edit_asset?: string;
+  edit_image_asset?: string;
   agent_scenes?: string[];
   // The scene number each agent scene is saved as. A retry of scenes 7 and 12 keeps scene-07 and scene-12; without it
   // the numbers run on from file_stem.

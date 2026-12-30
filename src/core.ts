@@ -8,7 +8,7 @@ import { KOKORO_DEFAULT_VOICE, KOKORO_MB, KOKORO_VOICES, kokoroReady, speakWithK
 import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
-import { characterLook, createCharacter, createProject, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration } from "./flow.js";
+import { characterLook, createCharacter, createProject, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, listProjects, openProject, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration, runImageEdit } from "./flow.js";
 import { JobQueue, type Job } from "./queue.js";
 import { BIN, COMPUTER, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
@@ -18,16 +18,30 @@ const words = (s: string) => s.split(/[^a-z0-9]+/i).filter((w) => w.length > 3).
 
 export const projectDir = (project: string) => resolve(OUTPUT_ROOT, project.replace(/[^\w.-]+/g, "_"));
 
+function assertNoAtMention(text: string | undefined, label: string): void {
+  if (!text || !text.includes("@")) return;
+  const sample = text.match(/@\S+/)?.[0] ?? "@";
+  throw new Error(
+    `${label} contains "${sample}". Never use '@' in Flow prompts (typing '@' opens Flow's asset-search popup and hijacks the rest of the text). Attach assets via reference_images / references / attach as 'asset:<title>' instead, and refer to them by plain name.`,
+  );
+}
+
+const IMAGE_ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "3:2", "2:3", "5:4", "4:5", "4:1", "1:4", "8:1", "1:8"] as const;
+
 const sceneSchema = z.object({
-  prompt: z.string().min(1).describe("Full English prompt for one clip: action, shot and camera move, location, style, light, sound."),
+  prompt: z
+    .string()
+    .min(1)
+    .describe("Full English prompt for one clip: action, shot and camera move, location, style, light, sound. Never use '@' mentions here; attach assets via reference_images as 'asset:<title>' and use plain names."),
   type: z.enum(["video", "image"]).default("video"),
   model: z
     .string()
     .optional()
-    .describe("Model label as shown in Flow, e.g. 'Omni 1.2 Flash', 'Omni 1.1 Flash', 'Veo 3.1 - Lite', 'Veo 3.1 - Fast', 'Veo 3.1 - Quality', 'Nano Banana Pro'. Images default to the newest Nano Banana (2.1 today); video omitted keeps Flow's current model."),
-  aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).optional().describe("Video supports 16:9 and 9:16 only."),
-  duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds (Omni 1.2 Flash supports 3-15s via slider; Omni 1.1 Flash supports 4/6/8/10s; Veo 3.1 clips are fixed at 8s)."),
-  resolution: z.enum(["360p", "720p"]).optional().describe("Video resolution. Omni models only."),
+    .describe("Model label as shown in Flow, e.g. 'Omni 1.2 Flash', 'Veo 3.1 - Lite', 'Nano Banana 3', 'Nano Banana 2.1', 'Nano Banana 2 Lite'. Images default to the newest Nano Banana (Nano Banana 3); video omitted keeps Flow's current model."),
+  aspect_ratio: z.enum(IMAGE_ASPECT_RATIOS).optional().describe("Video supports 16:9 and 9:16 only; images support all 14 Flow aspect ratios (16:9, 9:16, 1:1, 4:3, 3:4, 21:9, 3:2, 2:3, 5:4, 4:5, 4:1, 1:4, 8:1, 1:8)."),
+  duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds (Omni 1.2 Flash supports 3-15s via slider; Veo 3.1 - Lite is fixed at 8s)."),
+  resolution: z.enum(["360p", "720p", "1k", "2k"]).optional().describe("Video resolution ('360p'/'720p', Omni 1.2 Flash only) or image resolution ('1k'/'2k', Nano Banana 3 only)."),
+  thinking_level: z.enum(["low", "medium", "high"]).optional().describe("Image thinking level ('low', 'medium', 'high') for Nano Banana 3 / 2.1."),
   max_credits: z.number().int().min(0).default(25).describe("Safety cap: the scene is skipped (nothing spent) if Flow quotes more credits than this."),
   variants: z.number().int().min(1).max(4).optional().describe("Outputs per prompt (each one spends credits). Default 1."),
   first_frame: z
@@ -286,8 +300,9 @@ export const shapes = {
   caption_setup: {},
   agent: {
     project: z.string().min(1).describe("Folder name for the downloaded images."),
-    scenes: z.array(z.string().min(1)).min(1).max(50).describe("One image description per scene, in order."),
-    aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).default("16:9"),
+    scenes: z.array(z.string().min(1)).min(1).max(50).describe("One image description per scene, in order. Never use '@' mentions; pass references in `references` and refer to them by plain name."),
+    aspect_ratio: z.enum(IMAGE_ASPECT_RATIOS).default("16:9"),
+    thinking_level: z.enum(["low", "medium", "high"]).optional().describe("Image thinking level ('low', 'medium', 'high') for Agent image defaults."),
     download_quality: z.enum(["original", "upscaled"]).optional(),
     references: z
       .array(
@@ -327,16 +342,27 @@ export const shapes = {
   edit: {
     project: z.string().min(1).describe("Local folder for the edited clip."),
     asset: z.string().min(1).describe("Title (or title prefix) of a video already in the Flow project; see flow_assets."),
-    prompt: z.string().min(1).describe("What to change, e.g. 'change the time of day to golden hour', 'remove the cup', 'make it snow'."),
+    prompt: z.string().min(1).describe("What to change, e.g. 'change the time of day to golden hour', 'remove the cup', 'make it snow'. Never use '@' mentions."),
     acknowledge_cost: z
       .literal(true)
       .describe("Must be true. Flow shows no quote for edits, so max_credits cannot protect you: a 4 s clip cost 20 credits when measured. The real cost is reported on the finished job."),
     download_quality: z.enum(["original", "upscaled"]).optional(),
   },
+  image_edit: {
+    project: z.string().min(1).describe("Local folder for the edited image."),
+    asset: z.string().min(1).describe("Title (or title prefix) of an image already in the Flow project; see flow_assets."),
+    prompt: z.string().min(1).describe("What to change about the image, e.g. 'change the jacket to dark wool', 'remove the lamp on the left'. Never use '@' mentions."),
+    reference_images: z.array(z.string().min(1)).max(3).optional().describe("Optional reference images (absolute paths or 'asset:<title>') to guide the edit."),
+    aspect_ratio: z.enum(["Original", ...IMAGE_ASPECT_RATIOS]).optional().describe("Output aspect ratio; omit or 'Original' to preserve the image's aspect ratio."),
+    model: z.string().optional().describe("Image model (defaults to Nano Banana 3)."),
+    resolution: z.enum(["1k", "2k"]).optional().describe("Output resolution ('1k' or '2k', Nano Banana 3 only)."),
+    thinking_level: z.enum(["low", "medium", "high"]).optional().describe("Thinking level ('low', 'medium', 'high')."),
+    download_quality: z.enum(["original", "upscaled"]).optional(),
+  },
   continue_shot: {
     project: z.string().min(1).describe("Local folder for the new clip."),
     from_asset: z.string().min(1).describe("Title (or title prefix) of the video to continue from; see flow_assets."),
-    prompt: z.string().min(1).describe("What happens in the new clip, written as one continuous shot with one camera move."),
+    prompt: z.string().min(1).describe("What happens in the new clip, written as one continuous shot with one camera move. Never use '@' mentions; pass characters in `attach` and use plain names."),
     attach: z
       .array(z.string().min(1))
       .max(3)
@@ -382,6 +408,10 @@ export const shapes = {
         "The character's whole description AFTER the change, e.g. the old one with 'navy coat' swapped for 'red coat'. Scenes quote it word for word to hold the design, so a stale colour in it fights the new portrait. Without it, the change is added to the end of the old description.",
       ),
   },
+  projects: {},
+  open_project: {
+    project: z.string().min(1).describe("Project title (exact or unique prefix), UUID, or URL from flow_projects."),
+  },
   new_project: {
     title: z.string().max(80).optional().describe("Name for the new project, e.g. 'Desk lamp UGC ad'. Default: Flow's own date-and-time name."),
   },
@@ -391,20 +421,26 @@ export const shapes = {
       .string()
       .max(1200)
       .optional()
-      .describe("What the character looks like. Flow draws the portrait first (free image), then builds the character from it. Use this or `image`."),
+      .describe("What the character looks like. Without `image`/`images`, Flow draws the portrait first (free image), then builds the character from it. With `image`/`images`, guides Flow's character composer using those reference assets."),
     image: z
       .string()
       .min(1)
       .optional()
-      .describe("Existing picture instead of `describe`: absolute path, or 'asset:<title>' of an image already in the Flow project."),
-    aspect_ratio: z.enum(["3:4", "1:1", "9:16", "16:9", "4:3"]).optional().describe("Frame for the drawn portrait when using `describe`. Default 3:4."),
+      .describe("Single existing picture instead of `describe`: absolute path, or 'asset:<title>' of an image already in the Flow project."),
+    images: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(10)
+      .optional()
+      .describe("Multiple reference pictures (absolute paths and/or 'asset:<title>' of images already in the Flow project) to build a consistent character from, e.g. front, profile, back, or turnaround sheet. Free."),
+    aspect_ratio: z.enum(IMAGE_ASPECT_RATIOS).optional().describe("Frame for the drawn portrait when using `describe` alone. Default 3:4."),
     look: z
       .string()
       .max(1200)
       .optional()
-      .describe("With `image`: the person in the picture in words (face, hair, clothes). Every scene's character lock quotes it word for word, so describe only what the picture shows. Without it, an older description saved under the same name is dropped."),
+      .describe("With `image`/`images`: the person in the picture in words (face, hair, clothes). Every scene's character lock quotes it word for word, so describe only what the picture shows. Without it, an older description saved under the same name is dropped."),
     personality: z.string().max(500).optional().describe("How the character acts; Flow uses it when crafting scenes."),
-    voice: z.string().optional().describe("Flow voice name, e.g. 'Charon' (male, informative) or 'Aoede' (female, breezy)."),
+    voice: z.string().optional().describe("Flow voice name, e.g. 'Charon' (male, informative), 'Aoede' (female, breezy), or 'Orus'."),
   },
   techniques: { category: z.enum(["camera", "product", "transition", "image"]).optional() },
 };
@@ -440,11 +476,14 @@ export interface Core {
   techniques(a: Args<"techniques">): Promise<unknown>;
   voices(): Promise<unknown>;
   narrate(a: Args<"narrate">): Promise<unknown>;
+  projects(): Promise<unknown>;
+  open_project(a: Args<"open_project">): Promise<unknown>;
   new_project(a: Args<"new_project">): Promise<unknown>;
   character(a: Args<"character">): Promise<unknown>;
   characters(): Promise<unknown>;
   character_edit(a: Args<"character_edit">): Promise<unknown>;
   edit(a: Args<"edit">): Promise<unknown>;
+  image_edit(a: Args<"image_edit">): Promise<unknown>;
   trash(a: Args<"trash">): Promise<unknown>;
   discard(a: Args<"discard">): Promise<unknown>;
   set_key(a: Args<"set_key">): Promise<unknown>;
@@ -509,6 +548,7 @@ export class LocalCore implements Core {
     }
     if (job.params.continue_from) return runContinue(job);
     if (job.params.agent_scenes) return runAgentBatch(job);
+    if (job.params.edit_image_asset) return runImageEdit(job);
     if (job.params.edit_asset) return runEdit(job);
     return runGeneration(job);
   });
@@ -519,6 +559,10 @@ export class LocalCore implements Core {
   }
 
   async generate({ project, scenes }: Args<"generate">) {
+    for (const [i, s] of scenes.entries()) {
+      assertNoAtMention(s.prompt, `Scene ${i + 1} prompt`);
+      assertNoAtMention(s.outfit, `Scene ${i + 1} outfit`);
+    }
     const invalid = scenes.findIndex((s, i) => s.chain_previous && (i === 0 || s.first_frame || s.type === "image"));
     if (invalid >= 0) {
       throw new Error(`Scene ${invalid + 1}: chain_previous needs a preceding video scene in the same call and cannot be combined with first_frame.`);
@@ -689,7 +733,8 @@ export class LocalCore implements Core {
     return `${prefix}-${String(Math.max(0, ...onDisk, ...queued) + 1).padStart(2, "0")}`;
   }
 
-  async agent({ project, scenes, aspect_ratio, download_quality, references, scene_references }: Args<"agent">) {
+  async agent({ project, scenes, aspect_ratio, thinking_level, download_quality, references, scene_references }: Args<"agent">) {
+    for (const [i, scene] of scenes.entries()) assertNoAtMention(scene, `Scene ${i + 1}`);
     const output_dir = projectDir(project);
     if (scene_references && scene_references.length !== scenes.length) {
       throw new Error(`scene_references has ${scene_references.length} entries for ${scenes.length} scenes; give one list per scene (empty for none).`);
@@ -707,6 +752,7 @@ export class LocalCore implements Core {
       type: "image",
       max_credits: 0,
       aspect_ratio,
+      thinking_level,
       download_quality,
       agent_scenes: scenes,
       output_dir,
@@ -716,13 +762,35 @@ export class LocalCore implements Core {
   }
 
   async edit({ project, asset, prompt, download_quality }: Args<"edit">) {
+    assertNoAtMention(prompt, "prompt");
     const output_dir = projectDir(project);
     const job = this.queue.add({ prompt, type: "video", max_credits: 0, edit_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "edit") });
     return { output_dir, jobs: [jobView(job)] };
   }
 
+  async image_edit({ project, asset, prompt, reference_images, aspect_ratio, model, resolution, thinking_level, download_quality }: Args<"image_edit">) {
+    assertNoAtMention(prompt, "prompt");
+    const output_dir = projectDir(project);
+    const job = this.queue.add({
+      prompt,
+      type: "image",
+      max_credits: 0,
+      edit_image_asset: asset,
+      reference_images,
+      aspect_ratio,
+      model,
+      resolution,
+      thinking_level,
+      download_quality,
+      output_dir,
+      file_stem: this.nextStem(output_dir, "edit"),
+    });
+    return { output_dir, jobs: [jobView(job)] };
+  }
+
   // Flow's composer takes a start frame OR a character, never both; agent mode takes both, so this goes that way.
   async continue_shot({ project, from_asset, prompt, attach, aspect_ratio, mode, download_quality, force }: Args<"continue_shot">) {
+    assertNoAtMention(prompt, "prompt");
     // A lost queue entry is not proof that nothing ran: when the owner process is replaced mid-job the job vanishes
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
@@ -772,6 +840,17 @@ export class LocalCore implements Core {
     return trashAsset(name);
   }
 
+  async projects() {
+    if (this.queue.busy) throw new Error(BUSY);
+    return listProjects();
+  }
+
+  async open_project({ project }: Args<"open_project">) {
+    if (this.queue.busy) throw new Error(BUSY);
+    const opened = await openProject(project);
+    return { ...opened, note: "The Flow window now has this project open; every generation and asset call targets it." };
+  }
+
   async new_project({ title }: Args<"new_project">) {
     if (this.queue.busy) throw new Error(BUSY);
     const made = await createProject(title);
@@ -780,19 +859,23 @@ export class LocalCore implements Core {
 
   async character(a: Args<"character">) {
     if (this.queue.busy) throw new Error(BUSY);
-    if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
+    assertNoAtMention(a.describe, "describe");
+    assertNoAtMention(a.look, "look");
+    if (!a.image && !a.images?.length && !a.describe) throw new Error("Pass `describe`, `image`, or `images` for the character.");
     const made = await createCharacter(a);
     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
     // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
     // a mustard sweater, when the new picture showed loose hair and a grey tee).
-    if (a.describe) rememberCharacter(a.name, a.describe);
-    else if (a.look) rememberCharacter(a.name, a.look);
+    if (a.look) rememberCharacter(a.name, a.look);
+    else if (a.describe) rememberCharacter(a.name, a.describe);
     else forgetCharacter(a.name);
     return { ...made, use_as: `asset:${a.name}` };
   }
 
   async character_edit({ name, change, look }: Args<"character_edit">) {
     if (this.queue.busy) throw new Error(BUSY);
+    assertNoAtMention(change, "change");
+    assertNoAtMention(look, "look");
     const out = await editCharacter(name, change);
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.

@@ -30,11 +30,14 @@ export class RemoteCore implements Core {
   // Run here, not in the owner: they never touch Chrome, and the owner may be running older code.
   voices = voicesHere;
   narrate = narrateHere;
+  projects = () => call("projects", {});
+  open_project = (a: unknown) => call("open_project", a);
   new_project = (a: unknown) => call("new_project", a);
   character = (a: unknown) => call("character", a);
   characters = () => call("characters", {});
   character_edit = (a: unknown) => call("character_edit", a);
   edit = (a: unknown) => call("edit", a);
+  image_edit = (a: unknown) => call("image_edit", a);
   trash = (a: unknown) => call("trash", a);
   discard = (a: unknown) => call("discard", a);
   set_key = (a: unknown) => call("set_key", a);

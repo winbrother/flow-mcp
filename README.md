@@ -1,6 +1,6 @@
 # flow-mcp
 
-Drive **Google Flow** (flow.google.com) from Claude, Codex or any other MCP app, or from a local control
+Drive **Google Flow** (flow.google.com) from any MCP-compatible AI assistant or from a local control
 panel, using Flow's own credits (free with any Google account: 50 a day), not the pay-per-use video API.
 
 It is a small program that runs on your own machine. It opens its own Chrome window, signs in
@@ -8,10 +8,10 @@ as you, and clicks Flow's real buttons. There is no browser extension, no hosted
 account to create.
 
 ```
-Claude / Codex ──stdio──> flow-mcp ──Chrome DevTools Protocol──> Chrome (its own profile) ──> Flow
+MCP Client ──stdio──> flow-mcp ──Chrome DevTools Protocol──> Chrome (its own profile) ──> Flow
 ```
 
-**MCP** = Model Context Protocol, the standard that lets Claude use outside tools.
+**MCP** = Model Context Protocol, the open standard that lets AI assistants use outside tools.
 New here? [GETTING-STARTED.md](GETTING-STARTED.md) takes you from nothing to your first video, step by step, and
 [OVERVIEW.md](OVERVIEW.md) explains what it does in plain English, with no code names.
 
@@ -63,40 +63,12 @@ everyday browser.
 
 ---
 
-## Connect it to Claude, Codex or Antigravity
+## Connect it to an MCP client
 
-**Claude Code**
+`flow-mcp` communicates over standard MCP `stdio`. Point any MCP-compatible client (Antigravity,
+Codex, Cursor, VS Code, Claude, etc.) at `dist/index.js`:
 
-```bash
-claude mcp add --scope user flow -- node /absolute/path/to/flow-mcp/dist/index.js
-```
-
-`--scope user` makes it available in every folder; the default (`local`) only works in the folder you ran it from.
-
-**Claude Desktop**: add to `claude_desktop_config.json` (Mac: `~/Library/Application Support/Claude/`, Windows:
-`%APPDATA%\Claude\`). On Windows, write the path with doubled backslashes, like
-`"C:\\Users\\you\\flow-mcp\\dist\\index.js"`:
-
-```json
-{ "mcpServers": { "flow": { "command": "node", "args": ["/absolute/path/to/flow-mcp/dist/index.js"] } } }
-```
-
-**Codex**: add to `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`):
-
-```toml
-[mcp_servers.flow]
-command = "node"
-args = ["/absolute/path/to/flow-mcp/dist/index.js"]
-```
-
-Or run `codex mcp add flow -- node /absolute/path/to/flow-mcp/dist/index.js`. No timeout setting is needed:
-Codex, like most MCP apps, gives up on a tool call after 60 seconds, so any call that runs longer than about
-45 seconds (creating a character, a 1080p download) answers with a task id instead and keeps working, and
-`flow_wait` collects the result.
-
-**Antigravity** (Google's coding app): add a `flow` entry to `mcp_config.json`. On a Mac it lives in
-`~/.gemini/antigravity/`; you can also open it from the agent panel's **…** menu → **Manage MCP Servers** →
-**View raw config**. Keep any servers already listed and add this one beside them:
+**Standard `mcpServers` JSON** (Antigravity, Cursor, VS Code, Claude Desktop, and most MCP apps):
 
 ```json
 { "mcpServers": { "flow": { "command": "node", "args": ["/absolute/path/to/flow-mcp/dist/index.js"] } } }
@@ -108,15 +80,28 @@ To change where generated files are saved (default: `~/flow-mcp-out`), pass an o
 { "mcpServers": { "flow": { "command": "node", "args": ["/absolute/path/to/flow-mcp/dist/index.js", "/path/to/output-folder"] } } }
 ```
 
-**Other MCP apps** (Cursor, VS Code and others) take the same command and arguments in their own MCP
-settings. ChatGPT in the browser or the ChatGPT app can't use it: its connectors only reach servers on
-the internet, and this tool has to run on your own computer to drive your Chrome window.
+On Windows, write the path with doubled backslashes in JSON, like `"C:\\Users\\you\\flow-mcp\\dist\\index.js"`.
 
-Developed and tested with Claude. Codex and Antigravity speak the same protocol, so they should work the
-same way, but neither has been tried yet, so please report how it goes. Running two of them at once is safe:
-the first one started drives Flow, and the others pass their requests to it.
+Common config locations & CLI shortcuts:
 
-Restart the app, then ask it: *"check my Flow session"*. You should get your plan and credit balance
+- **Antigravity**: add to `mcp_config.json` (Mac: `~/.gemini/antigravity/mcp_config.json`, or via the agent panel's **…** menu → **Manage MCP Servers** → **View raw config**).
+- **Codex**: run `codex mcp add flow -- node /absolute/path/to/flow-mcp/dist/index.js`, or add to `~/.codex/config.toml` (Windows: `%USERPROFILE%\.codex\config.toml`):
+  ```toml
+  [mcp_servers.flow]
+  command = "node"
+  args = ["/absolute/path/to/flow-mcp/dist/index.js"]
+  ```
+- **Claude Code / Claude Desktop**: run `claude mcp add --scope user flow -- node /absolute/path/to/flow-mcp/dist/index.js`, or add to `claude_desktop_config.json` (Mac: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`).
+- **Other MCP apps** (Cursor, VS Code, Windsurf, etc.): paste the same `command` and `args` into their MCP settings. Web-only assistants (like ChatGPT in the browser) cannot use it because `flow-mcp` runs locally to drive your Chrome window.
+
+No custom timeout setting is needed: most MCP clients time out a tool call after ~60 seconds, so any
+call that runs longer than ~45 seconds (creating a character, a 1080p download) returns a task id
+and keeps working in the background, and `flow_wait` collects the result.
+
+Running multiple MCP clients at once (or a client alongside the control panel) is safe: the first
+process started drives Flow, and the others pass their requests to it.
+
+Restart your client, then ask it: *"check my Flow session"*. You should get your plan and credit balance
 back. Everything after that is plain English; you never type tool names.
 
 ---
@@ -183,8 +168,8 @@ The panel ships with the repo but is not started for you: run `npm run studio` w
 Opening `studio/index.html` as a plain file does nothing; the page needs the server behind it, and
 says so in red if you try.
 
-Claude's own process serves the same panel while it runs. Whichever process starts first owns the
-Chrome tab and the job queue; the other talks to it over a local API, so Claude and the panel always
+The MCP server process serves the same panel while it runs. Whichever process starts first owns the
+Chrome tab and the job queue; the other talks to it over a local API, so your assistant and the panel always
 agree on what is running. That API listens on 127.0.0.1 only and needs a per-run token
 (`~/.flow-mcp/token`).
 
@@ -195,18 +180,22 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | Tool | Purpose |
 |---|---|
 | `flow_status` | Session state (signed in, project open, plan, credits left), queue, pacing, prompt playbook |
-| `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap |
+| `flow_generate` | Queue scenes: prompt, image or video, model, aspect (14 ratios for Nano Banana 3 images), duration, resolution (`360p`/`720p` video, `1k`/`2k` image), `thinking_level`, variants, first/last frame, reference images, `max_credits` cap |
 | `flow_wait` | Wait for jobs, or for the task id of a slow call; returns file paths and results. Answers within about 40 s, so call again until `finished` is true |
 | `flow_cancel` | Cancel a job that has not started |
 | `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1) |
 | `flow_assets` | List images and videos already in the Flow project (usable as `asset:<title>`) |
 | `flow_download` | Download existing project media without regenerating. Free, including the 1080p / 2K upscale. A scene comes down as one stitched film |
 | `flow_trash` | Move an image, video or scene in the Flow project to Flow's Trash, where it can be restored. Exact title only; refuses if two items share it; never deletes permanently |
-| `flow_agent_images` | Fast image batch: hands up to 50 scenes to Flow's own Agent mode, rendered in parallel (20 images in ~204 s), 0 credits. Each image is matched back to its scene by its stored prompt, so file numbers are right in any finish order. Scenes the agent drops are re-asked of it (up to 2 rounds), then re-run one by one. `references` attaches characters, places and objects once in the agent's composer (like its + button), and `scene_references` says which scenes use which, so a whole story stays on-model; scenes made one by one keep their references |
+| `flow_agent_images` | Fast image batch: hands up to 50 scenes to Flow's own Agent mode, rendered in parallel (20 images in ~204 s), 0 credits. Each image is matched back to its scene by its stored prompt, so file numbers are right in any finish order. Scenes the agent drops are re-asked of it (up to 2 rounds), then re-run one by one. `references` attaches characters, places and objects once in the agent's composer (like its + button), and `scene_references` says which scenes use which, so a whole story stays on-model; scenes made one by one keep their references. Supports `thinking_level` |
 | `flow_edit` | Video-to-video edit of a clip already in the project (relight, weather, remove objects). Flow shows no quote first; about 20 credits for a 4 s clip |
+| `flow_image_edit` | Edit an image already in the Flow project in place using Flow's image editor (Nano Banana 3, 0 credits). Supports optional `reference_images`, `aspect_ratio` (default `Original`), `resolution` (`1k`/`2k`), and `thinking_level` (`low`/`medium`/`high`) |
 | `flow_continue` | Start a clip from the last frame of an existing one **with a character or your avatar still attached**. The composer allows a start frame or attached characters, never both, so this drives Flow's agent mode, which does both. No quote beforehand |
-| `flow_character` | Create a reusable character from a description (Flow draws the portrait) or an image, with a personality and a stock voice; use it as `asset:<name>` |
+| `flow_character` | Create a reusable character from a description (`describe`, Flow draws the portrait), a single picture (`image`), or multiple reference pictures/assets (`images`, optionally paired with `describe`), with a personality and a stock voice; use it as `asset:<name>` |
 | `flow_character_edit` | Restyle an existing character in place (free) and save the new portrait; name, personality and voice are kept, so every scene referencing it updates. Pass `look` with the updated description; with only a name it re-saves the current portrait |
+| `flow_projects` | List existing Google Flow projects (`id`, `title`, `url`, and `open: true` if currently open). Pass a title or id to `flow_open_project` to select one |
+| `flow_open_project` | Select and open an existing Google Flow project in the Flow window by title (exact or unique prefix), UUID, or URL from `flow_projects`. Free |
+| `flow_new_project` | Create a new, empty Google Flow project and open it in the Flow window, optionally with a name. Free. Characters belong to a project, so make them again in the new one |
 | `flow_characters` | List the project's characters |
 | `flow_techniques` | 39 film-technique prompt presets (camera moves, product shots, transitions, image commands); pass an id as a scene's `technique` |
 | `flow_narrate` | Free narration audio, any length: `kokoro` (the default, a voice that runs on your computer, 28 voices and a `speed`), or `gemini` (Google AI Studio text-to-speech, with the same voices Flow has, plus a `style` note; falls back to Kokoro when the daily limit is used up) |
@@ -214,6 +203,7 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | `flow_captions` | Burn spoken-word captions into any video, landscape or vertical, in one of five styles, at any height and size, in normal, capital or lowercase letters, in about 100 languages; returns the transcript so a misheard word can be fixed and the call repeated (local whisper.cpp, Chrome and FFmpeg, no credits) |
 | `flow_transcribe` | Hear the words in any video or audio on your computer, with each word's start and end time (local whisper.cpp, free) |
 | `flow_assemble` | Join clips into one MP4 (a project's clips, or any you list, in order) with optional music and voiceover, and separate volume for the clips' own sound. A voiceover can also be built line by line (`voice_lines`), each line cut from a take and placed at its own moment, for narration timed to on-screen titles (local FFmpeg, no credits) |
+| `flow_presenter` | Build an explainer from one recording of a talking presenter: each stretch shows them full frame (with optional slow zoom) or in a circle in a corner over another clip, keeping their audio throughout (local FFmpeg, free) |
 
 **Continuity between shots:** `chain_previous` (this clip starts on the last frame of the previous
 one), `first_frame` + `last_frame` (animate between two stills you chose), `reference_images` (keep a
@@ -255,7 +245,7 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
 
 | Symptom | Cause |
 |---|---|
-| Mac: the server will not start, `EPERM: operation not permitted` | The folder is in a macOS-protected location. Move it out of `~/Desktop`, `~/Documents` or `~/Downloads` and update the path in your Claude config |
+| Mac: the server will not start, `EPERM: operation not permitted` | The folder is in a macOS-protected location. Move it out of `~/Desktop`, `~/Documents` or `~/Downloads` and update the path in your MCP client config |
 | *"Not signed in"* or *"no project open"* | Run `npm run login`, sign in, open a Flow project, leave the window open |
 | A clip generated but no file arrived | The media is still in Flow. `flow_download` pulls it back for nothing. Never re-generate and pay twice |
 | Everything times out | The Chrome window was closed, or the machine slept. Reopen it with `npm run login` |

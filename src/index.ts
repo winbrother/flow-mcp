@@ -101,7 +101,7 @@ server.registerTool(
   {
     title: "Queue Flow generations",
     description:
-      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (approx. per video: Omni 1.2 Flash 3-60, Omni 1.1 Flash 4-15, Veo 3.1 Lite 10, Fast 20, Quality 100; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
+      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (approx. per video: Omni 1.2 Flash 3-60, Veo 3.1 - Lite 10; images 0 with Nano Banana 3/2.1/2 Lite). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
     inputSchema: shapes.generate,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -190,6 +190,18 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_image_edit",
+  {
+    title: "Edit an existing image in place",
+    description:
+      "Edit an image already in the Flow project in place using Flow's image editor (Nano Banana 3, 0 credits). Supports optional reference_images, aspect_ratio (default 'Original'), resolution ('1k'/'2k'), and thinking_level ('low'/'medium'/'high'). Queued like a generation; use flow_wait for the file.",
+    inputSchema: shapes.image_edit,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(core.image_edit(args)),
+);
+
+server.registerTool(
   "flow_continue",
   {
     title: "Continue a clip, keeping a character attached",
@@ -218,7 +230,7 @@ server.registerTool(
   {
     title: "Create a reusable character",
     description:
-      "Create a reusable Flow character (person, mascot, product) so it looks the same in every scene. Free. Give `describe` and Flow draws the portrait first, or `image` to use a picture you already have; optionally a personality and a stock voice. Afterwards pass 'asset:<name>' in a scene's reference_images.",
+      "Create a reusable Flow character (person, mascot, product) so it looks the same in every scene. Free. Give `describe` (Flow draws the portrait first), `image` (a single picture), or `images` (multiple reference pictures/project assets, optionally paired with `describe`); optionally a personality and a stock voice. Afterwards pass 'asset:<name>' in a scene's reference_images.",
     inputSchema: shapes.character,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -235,6 +247,28 @@ server.registerTool(
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(patient("flow_character_edit", core.character_edit(args))),
+);
+
+server.registerTool(
+  "flow_projects",
+  {
+    title: "List Flow projects",
+    description: "List existing Google Flow projects (id, title, url, and open: true if currently open). Pass a title or id to flow_open_project to select one.",
+    inputSchema: shapes.projects,
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  () => reply(patient("flow_projects", core.projects())),
+);
+
+server.registerTool(
+  "flow_open_project",
+  {
+    title: "Open an existing Flow project",
+    description: "Select and open an existing Google Flow project in the Flow window by title (exact or unique prefix), UUID, or URL from flow_projects. Free.",
+    inputSchema: shapes.open_project,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  (args) => reply(patient("flow_open_project", core.open_project(args))),
 );
 
 server.registerTool(
